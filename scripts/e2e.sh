@@ -10,10 +10,15 @@
 # run the same checks: one contract, two wires. The binary for http needs
 # the http feature (cargo build --release --features http --example echo).
 #
-# Needs `bowire` (the Bowire CLI), curl, jq and Python (for the zip; set
-# PYTHON if it is not `python3`) on PATH. Every wait is on a signal: a
-# line the sidecar or the host prints once it accepts connections, and SSE
-# requests returning when the host ends the stream.
+# Talks to the workbench over bowire.invoke.v1 (Bowire 2.14 or later): the
+# transcoded /api/v1/invoke routes and the channel's WebSocket.
+#
+# Needs `bowire` (the Bowire CLI), curl, jq and Python (for the zip and the
+# WebSocket client scripts/ws-channel.py; set PYTHON if it is not
+# `python3`) on PATH. Every wait is on a signal: a line the sidecar or the
+# host prints once it accepts connections, a stream request returning when
+# the host ends the stream, and the channel's WebSocket closing when the
+# host is done.
 
 set -euo pipefail
 
@@ -83,6 +88,14 @@ mkdir -p "$work/ws"
 # Windows form of the MSYS one.
 ws=$(cygpath -m "$work/ws" 2>/dev/null || echo "$work/ws")
 q="workspaceId=e2e&storageRoot=$ws&serverUrl=$target"
+# The workspace stays in the query; the call itself is the JSON body.
+wq="workspaceId=e2e&storageRoot=$ws"
+
+# The body of an InvokeRequest for $1 with the one JSON message $2.
+call() {
+  jq -nc --arg target "$target" --arg id "$id" --arg method "$1" --arg message "$2" \
+    '{serverUrl: $target, protocol: $id, service: "DemoService", method: $method, messages: [$message]}'
+}
 
 # Settings end to end: the declaration reaches the Settings dialog's
 # endpoint with the options a select needs, and a value set in a workspace
@@ -92,55 +105,51 @@ echo "== settings"
 curl -sf "$url/api/protocols?$q" | jq -e '.[] | select(.id == "echo-rs") | .settings[] | select(.key == "transform")
            | .type == "select" and ([.options[].value] == ["none","upper","lower"])'
 
+# Asserts that Echo of {"message":"hi"} comes back as {"echoed": $1}.
 echo_hi() {
-  curl -sf -X POST "$url/api/invoke?$q" -H 'content-type: application/json' \
-    -d '{"protocol":"echo-rs","service":"DemoService","method":"Echo","messages":["{\"message\":\"hi\"}"]}' \
-    | jq -r .response
+  curl -sf -X POST "$url/api/v1/invoke?$wq" -H 'content-type: application/json' \
+    -d "$(call Echo '{"message":"hi"}')" \
+    | jq -e --argjson want "$1" '.response | fromjson | .echoed == $want'
 }
-echo_hi | grep -q '"message":"hi"'
+echo_hi '{"message":"hi"}'
 curl -sf -X PUT "$url/api/plugins/settings/echo-rs/transform?$q" \
   -H 'content-type: application/json' -d '{"value":"upper"}' > /dev/null
-echo_hi | grep -q '"MESSAGE":"HI"'
+echo_hi '{"MESSAGE":"HI"}'
 curl -sf -X PUT "$url/api/plugins/settings/echo-rs/transform?$q" \
   -H 'content-type: application/json' -d '{"value":null}' > /dev/null
-echo_hi | grep -q '"message":"hi"'
+echo_hi '{"message":"hi"}'
 
-# A server stream: the workbench's stream endpoint, which runs the host's
-# invokeStream. Over http its frames reach the host as $/stream/data on the
-# sidecar's SSE stream, and $/stream/end is what ends this request.
+# A server stream: InvokeStream, which runs the host's invokeStream. Over
+# http its frames reach the host as $/stream/data on the sidecar's SSE
+# stream, and $/stream/end is what ends this request. The answer is one JSON
+# object per line: the trace id, then the frames; a clean stream just ends,
+# a failed one ends with a google.rpc.Status line (an object with a code).
 echo "== server stream"
-messages=$(jq -rn '[{"message":"hi"} | tojson] | tojson | @uri')
-curl -sfN "$url/api/invoke/stream?$q&protocol=$id&service=DemoService&method=Count&messages=$messages" \
-  > "$work/stream.txt"
+curl -sfN -X POST "$url/api/v1/invoke:stream?$wq" -H 'content-type: application/json' \
+  -d "$(call Count '{"message":"hi"}')" > "$work/stream.txt"
 cat "$work/stream.txt"
-grep '^data: ' "$work/stream.txt" | sed 's/^data: //' | jq -s -e \
-  '[.[] | select(.data != null) | .data | fromjson] | [.[].n] == [1,2,3] and all(.echoed.message == "hi")'
-grep -q '^event: done' "$work/stream.txt"
+jq -s -e '(.[0].traceId | type == "string")
+  and all(.[]; has("code") | not)
+  and ([.[] | select(.frame) | .frame.data | fromjson]
+       | [.[].n] == [1,2,3] and all(.echoed.message == "hi"))' "$work/stream.txt"
 
 # A duplex method. The CLI has no duplex mode (`bowire call --stream`
 # drives invokeStream, not openChannel), so this goes through the
-# workbench's channel endpoints exactly as the browser UI does: open, read
-# the SSE stream, send twice, close. The stream ending with `event: done`
-# is the host having received `$/channel/closed`.
+# workbench's channel WebSocket exactly as the browser UI does: open, send
+# twice, half-close, read until the host closes. `done` and close code 1000
+# are the host having received `$/channel/closed`. curl cannot hold a
+# WebSocket portably, hence scripts/ws-channel.py.
 echo "== duplex channel"
-open=$(curl -sf -X POST "$url/api/channel/open?serverUrl=$target" \
-  -H 'content-type: application/json' \
-  -d '{"service":"DemoService","method":"Chat","protocol":"echo-rs"}')
-echo "$open"
-channel=$(echo "$open" | jq -er .channelId)
-
-curl -sfN "$url/api/channel/$channel/responses" > "$work/responses.txt" &
-sse=$!
-for word in one two; do
-  curl -sf -X POST "$url/api/channel/$channel/send" -H 'content-type: application/json' \
-    -d "{\"message\":\"{\\\"message\\\":\\\"$word\\\"}\"}" | jq -e '.sent == true'
-done
-curl -sf -X POST "$url/api/channel/$channel/close" | jq -e '.closed == true'
-wait $sse
-cat "$work/responses.txt"
-grep -q 'echoed\\":{\\"message\\":\\"one' "$work/responses.txt"
-grep -q 'echoed\\":{\\"message\\":\\"two' "$work/responses.txt"
-grep -q '^event: done' "$work/responses.txt"
+open=$(jq -nc --argjson call "$(call Chat '{}')" '{open: {call: ($call | del(.messages)), methodType: "Duplex"}}')
+"${PYTHON:-python3}" "$here/scripts/ws-channel.py" "${url/#http/ws}/api/v1/channel" "$open" \
+  '{"send":"{\"message\":\"one\"}"}' '{"send":"{\"message\":\"two\"}"}' '{"close":true}' \
+  > "$work/channel.txt"
+cat "$work/channel.txt"
+jq -s -e '(.[0].opened.serverStreaming == true)
+  and ([.[] | select(.sent) | .sent.sequence] == [1,2])
+  and ([.[] | select(.frame) | .frame.data | fromjson | .echoed.message] == ["one","two"])
+  and (.[-2].done.sentCount == 2)
+  and (.[-1].closeCode == 1000)' "$work/channel.txt"
 
 # The hand-entry form the example declares (Kuestenlogik/Bowire#1003). A
 # host before 2.11 has no ManualEntry service (404): a note, not a failure,

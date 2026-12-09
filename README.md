@@ -193,7 +193,7 @@ Over HTTP/SSE it runs on its own and prints the address it listens on:
 cargo run --features http --example echo -- --http 127.0.0.1:0
 ```
 
-`scripts/e2e.sh stdio|http <echo-binary>` installs the example into a real Bowire host either way and drives discovery, settings, a server stream and a duplex channel through it. CI runs both.
+`scripts/e2e.sh stdio|http <echo-binary>` installs the example into a real Bowire host either way and drives discovery, settings, a server stream and a duplex channel through it, over the workbench's `bowire.invoke.v1` routes (`POST /api/v1/invoke`, `POST /api/v1/invoke:stream`, and the channel's WebSocket at `/api/v1/channel`, which `scripts/ws-channel.py` drives). It needs Bowire 2.14 or later, curl, jq and Python. CI runs both.
 
 ## Ship to Bowire
 
