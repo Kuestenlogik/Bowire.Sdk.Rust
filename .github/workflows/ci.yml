@@ -5,6 +5,15 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  # Kuestenlogik/Bowire#418: the e2e jobs run the example against the
+  # latest Bowire CLI. A Bowire release fans `bowire-released` out to every
+  # repo tagged `bowire-cascade`, so the new host is checked right away; the
+  # weekly run catches drift between releases.
+  repository_dispatch:
+    types: [bowire-released]
+  schedule:
+    - cron: "17 5 * * 1"
+  workflow_dispatch:
 
 env:
   CARGO_TERM_COLOR: always
