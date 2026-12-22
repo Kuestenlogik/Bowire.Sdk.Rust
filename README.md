@@ -195,6 +195,8 @@ cargo run --features http --example echo -- --http 127.0.0.1:0
 
 `scripts/e2e.sh stdio|http <echo-binary>` installs the example into a real Bowire host either way and drives discovery, settings, a server stream and a duplex channel through it, over the workbench's `bowire.invoke.v1` routes (`POST /api/v1/invoke`, `POST /api/v1/invoke:stream`, and the channel's WebSocket at `/api/v1/channel`, which `scripts/ws-channel.py` drives). It needs Bowire 2.14 or later, curl, jq and Python. CI runs both.
 
+CI runs these checks on every push and pull request, after every Bowire release (Bowire's release workflow sends `bowire-released` to repos tagged `bowire-cascade`) and every Monday, so a host change that breaks the sidecar contract shows up without a change here.
+
 ## Ship to Bowire
 
 Build a release binary, drop it next to `sidecar.json`, zip both, install:
